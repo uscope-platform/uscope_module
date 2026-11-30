@@ -15,9 +15,9 @@
  */
 
 /*
- * IPI doorbells between Linux and the R5 cores, through the kernel IPI mailbox
+ * IPI messages between Linux and the R5 cores, through the kernel IPI mailbox
  * driver (ZynqMP IPI registers are only reachable from Linux through the secure
- * firmware, which that driver handles). One doorbell per RPU core.
+ * firmware, which that driver handles). One channel pair per RPU core.
  *
  * Device tree, in the uScope node (APU IPI7 to RPU0 / RPU1):
  *   mboxes = <&{/axi/ipi@ff340000/child@ff310000} 0>,
@@ -25,30 +25,142 @@
  *            <&{/axi/ipi@ff340000/child@ff320000} 0>,
  *            <&{/axi/ipi@ff340000/child@ff320000} 1>;
  *   mbox-names = "tx_0", "rx_0", "tx_1", "rx_1";
- * A core whose pair is missing simply has no doorbell.
+ * A core whose pair is missing simply has no channel. The child nodes must
+ * describe the message buffers (local/remote request/response regions, as
+ * the generated ZynqMP device tree does): every doorbell carries a struct
+ * ucube_ipi_msg, the management channel. The application's data goes
+ * through the shared memory window.
+ *
+ * The module pushes each core its window: from a remoteproc subdevice whose
+ * start() runs every time remoteproc boots the core, and at load to a core
+ * that is already running. The core's remoteproc comes from
+ *   ucube,rproc = <&{/remoteproc@ffe00000/r5f@0}>, <&{/remoteproc@ffe00000/r5f@1}>;
+ * in the uScope node, one entry per core.
  *
  * Userspace, on /dev/uscope_shm_<core>:
- *   ioctl(fd, IOCTL_RING_RPU)  ring that R5
- *   poll()/read()              wait for that R5 to ring back; read() returns a
- *                              u32 with the number of doorbells since last read
+ *   ioctl(fd, IOCTL_RING_RPU)  send that R5 a doorbell message
+ *   poll()/read()              wait for that R5 to send one back; read()
+ *                              returns a u32 with the number of doorbells
+ *                              since the last read
  */
 
 #include "ucube_lkm.h"
 
-/* R5 rang: acknowledge (or the next doorbell never arrives) and wake readers */
-static void ucube_ipi_rx(struct mbox_client *cl, void *msg)
+/* A message for the core, zeroed apart from `cmd`: fill in the data after */
+struct zynqmp_ipi_message *ucube_ipi_msg_alloc(struct device *dev, u32 cmd)
+{
+    struct zynqmp_ipi_message *m;
+    struct ucube_ipi_msg body = { .cmd = cmd };
+
+    m = devm_kzalloc(dev, struct_size(m, data, RPU_IPI_MSG_LEN), GFP_KERNEL);
+    if (!m)
+        return NULL;
+    m->len = RPU_IPI_MSG_LEN;
+    memcpy(m->data, &body, sizeof(body));
+    return m;
+}
+
+/* Queue `msg` for core r. `msg` must stay valid until it is sent. */
+int ucube_ipi_send(struct ucube_rpu *r, struct zynqmp_ipi_message *msg)
+{
+    int rc;
+
+    if (!r->ipi_tx || !msg)
+        return -ENODEV;
+
+    rc = mbox_send_message(r->ipi_tx, msg);
+    return rc < 0 ? rc : 0;
+}
+
+/* R5 sent a message: acknowledge it (or the next one never arrives), act on it */
+static void ucube_ipi_rx(struct mbox_client *cl, void *data)
 {
     struct ucube_rpu *r = container_of(cl, struct ucube_rpu, ipi_cl);
+    struct zynqmp_ipi_message *m = data;
+    struct ucube_ipi_msg msg;
 
+    /* The driver copied the buffer before calling us: the ack may come first */
     if (mbox_send_message(r->ipi_rx, NULL) < 0)
         dev_err(cl->dev, "IPI %d ack failed\n", r->core);
 
-    /* The firmware asking for its shared memory window: answered here */
-    if (ucube_shm_announce(r))
+    if (!m || m->len < sizeof(msg)) {
+        dev_warn_ratelimited(cl->dev, "IPI %d: message without a buffer; "
+                             "do the mailbox nodes describe the IPI buffers?\n", r->core);
+        return;
+    }
+    memcpy(&msg, m->data, sizeof(msg));
+
+    switch (msg.cmd) {
+    case RPU_IPI_DOORBELL:
+        atomic_inc(&r->ipi_count);
+        wake_up_interruptible(&r->ipi_wq);
+        break;
+    default:
+        dev_warn_ratelimited(cl->dev, "IPI %d: unknown message 0x%08x\n", r->core, msg.cmd);
+        break;
+    }
+}
+
+/* remoteproc just released the core: give it its window */
+static int ucube_rproc_start(struct rproc_subdev *sd)
+{
+    struct ucube_rpu *r = container_of(sd, struct ucube_rpu, rproc_sd);
+
+    /*
+     * The firmware may not have set up its IPI channel yet: the message waits
+     * in the buffer, still pending, until the firmware enables its interrupt.
+     * Never fail the boot over it. No window (shm_size=0): nothing to send.
+     */
+    if (r->ipi_window && ucube_shm_announce(r))
+        dev_warn(dev_data->shm_dev, "core %d: cannot send the shared memory window\n", r->core);
+    return 0;
+}
+
+/*
+ * Hook into core r's remoteproc, so its window is sent every time it boots.
+ * Returns whether the core is running now, or true if its remoteproc is not
+ * known (then the caller sends the window once, and that is all it gets).
+ */
+static bool ucube_rproc_attach(struct device *dev, struct ucube_rpu *r)
+{
+    struct rproc *rproc;
+    bool running;
+    u32 ph;
+
+    if (of_property_read_u32_index(dev->of_node, "ucube,rproc", r->core, &ph)) {
+        dev_warn(dev, "core %d: no ucube,rproc entry, its window is only sent at load\n", r->core);
+        return true;
+    }
+
+    rproc = rproc_get_by_phandle(ph);
+    if (!rproc) {
+        dev_warn(dev, "core %d: remoteproc not found, its window is only sent at load\n", r->core);
+        return true;
+    }
+
+    r->rproc = rproc;
+    r->rproc_sd.start = ucube_rproc_start;
+
+    /* rproc->lock serialises us with boot and shutdown, which walk the list */
+    mutex_lock(&rproc->lock);
+    rproc_add_subdev(rproc, &r->rproc_sd);
+    running = rproc->state == RPROC_RUNNING;
+    mutex_unlock(&rproc->lock);
+    return running;
+}
+
+static void ucube_rproc_detach(struct ucube_rpu *r)
+{
+    struct rproc *rproc = r->rproc;
+
+    if (!rproc)
         return;
 
-    atomic_inc(&r->ipi_count);
-    wake_up_interruptible(&r->ipi_wq);
+    mutex_lock(&rproc->lock);
+    rproc_remove_subdev(rproc, &r->rproc_sd);
+    mutex_unlock(&rproc->lock);
+    rproc_put(rproc);
+    r->rproc = NULL;
 }
 
 static void ucube_ipi_init_core(struct device *dev, struct ucube_rpu *r)
@@ -84,17 +196,25 @@ static void ucube_ipi_init_core(struct device *dev, struct ucube_rpu *r)
         return;
     }
 
-    dev_info(dev, "IPI doorbell %d ready\n", r->core);
+    r->ipi_doorbell = ucube_ipi_msg_alloc(dev, RPU_IPI_DOORBELL);
+    if (!r->ipi_doorbell) {
+        mbox_free_channel(r->ipi_rx);
+        mbox_free_channel(r->ipi_tx);
+        r->ipi_rx = NULL;
+        r->ipi_tx = NULL;
+        return;
+    }
+
+    dev_info(dev, "IPI channel %d ready\n", r->core);
 
     /*
-     * Tell a core that is already running about its (new) shared memory
-     * window: it rings back, and the receive callback announces the window.
-     * A core that is not running just finds a stale doorbell when it starts,
-     * which the firmware discards.
+     * From now on remoteproc sends the window at every boot. A core that is
+     * already running gets its (new) window now. One that is not gets
+     * nothing: a message to it would only sit pending, holding back the
+     * channel, until it boots and the start hook sends the window anyway.
      */
-    ucube_shm_map_mailbox(dev, r);
-    if (r->shm_mailbox)
-        ucube_ipi_ring(r);
+    if (ucube_rproc_attach(dev, r) && r->ipi_window)
+        ucube_shm_announce(r);
 }
 
 void ucube_ipi_init(struct device *dev)
@@ -108,6 +228,8 @@ void ucube_ipi_free(void)
     for (int i = 0; i < N_RPU_CORES; i++) {
         struct ucube_rpu *r = &dev_data->rpu[i];
 
+        /* First, so no boot sends on a channel being freed */
+        ucube_rproc_detach(r);
         if (r->ipi_rx)
             mbox_free_channel(r->ipi_rx);
         if (r->ipi_tx)
@@ -119,11 +241,5 @@ void ucube_ipi_free(void)
 
 int ucube_ipi_ring(struct ucube_rpu *r)
 {
-    int rc;
-
-    if (!r->ipi_tx)
-        return -ENODEV;
-
-    rc = mbox_send_message(r->ipi_tx, NULL);
-    return rc < 0 ? rc : 0;
+    return ucube_ipi_send(r, r->ipi_doorbell);
 }

@@ -22,16 +22,12 @@
  * the physical addresses are published in sysfs (shm_addr_<core>) and
  * userspace maps a window through /dev/uscope_shm_<core>.
  *
- * The firmware learns its window through a mailbox in its own TCM (see
- * RPU_SHM_MAILBOX_* in ucube_lkm.h). A core's TCM is only powered while
- * remoteproc runs it, so the mailbox is only touched in answer to a doorbell
- * from that core:
- *   - the firmware empties the mailbox, sets its magic and rings at boot;
- *   - on every doorbell from a core whose mailbox has the magic but not the
- *     current window, ucube_shm_announce() writes size, then addr, and rings
- *     back; that doorbell is not passed on to userspace;
- *   - on load the module rings every core with a doorbell, so a core that is
- *     already running rings back and gets the new window.
+ * The firmware learns its window from an IPI message (RPU_IPI_SHM_WINDOW,
+ * ucube_lkm.h), which ucube_shm_announce() pushes to it:
+ *   - every time remoteproc starts the core (a remoteproc subdevice,
+ *     ucube_lkm_ipi.c);
+ *   - when the module loads, to a core that is already running, so it gets
+ *     the new window.
  */
 
 #include <linux/log2.h>
@@ -91,7 +87,7 @@ static void ucube_shm_free_windows(struct device *dev)
     for (int i = 0; i < N_RPU_CORES; i++) {
         struct ucube_rpu *r = &dev_data->rpu[i];
 
-        r->shm_mailbox = NULL;      /* devm mapping, released with the device */
+        r->ipi_window = NULL;       /* devm allocation, released with the device */
         if (!r->shm_va)
             continue;
         dma_free_coherent(dev, r->shm_size, r->shm_va, r->shm_phys);
@@ -99,6 +95,32 @@ static void ucube_shm_free_windows(struct device *dev)
         r->shm_phys = 0;
         r->shm_size = 0;
     }
+}
+
+/*
+ * Build the message announcing core r's window, sent as is every time: the
+ * window does not move while the module is loaded. A window the R5 cannot
+ * reach gets no message and is never announced.
+ */
+static int ucube_shm_build_window_msg(struct device *dev, struct ucube_rpu *r)
+{
+    struct ucube_ipi_msg body = { .cmd = RPU_IPI_SHM_WINDOW };
+
+    /* The R5 can only reach DDR_LOW (below 2 GB): no point announcing it */
+    if (r->shm_phys + r->shm_size > SZ_2G) {
+        dev_warn(dev, "shared memory %d at 0x%llx is out of the R5's reach, not announced\n",
+                 r->core, (unsigned long long)r->shm_phys);
+        return 0;
+    }
+
+    r->ipi_window = ucube_ipi_msg_alloc(dev, RPU_IPI_SHM_WINDOW);
+    if (!r->ipi_window)
+        return -ENOMEM;
+
+    body.data[0] = lower_32_bits(r->shm_phys);
+    body.data[1] = r->shm_size;
+    memcpy(r->ipi_window->data, &body, sizeof(body));
+    return 0;
 }
 
 int ucube_shm_alloc(struct device *dev)
@@ -140,6 +162,12 @@ int ucube_shm_alloc(struct device *dev)
         r->shm_size = shm_size;
         dev_info(dev, "shared memory %d: %zu bytes at 0x%llx\n",
                  i, r->shm_size, (unsigned long long)r->shm_phys);
+
+        rc = ucube_shm_build_window_msg(dev, r);
+        if (rc) {
+            ucube_shm_free_windows(dev);
+            return rc;
+        }
     }
     dev_data->shm_dev = dev;
 
@@ -174,55 +202,10 @@ int ucube_shm_mmap(struct ucube_rpu *r, struct vm_area_struct *vma)
 }
 
 /*
- * Map the mailbox in core r's BTCM. Only maps it: the TCM may be powered off
- * until remoteproc starts the core, so nothing is read or written here.
+ * Send core r its window. Called when remoteproc starts the core and when the
+ * module loads. Returns 0, or a negative errno if it cannot be sent.
  */
-void ucube_shm_map_mailbox(struct device *dev, struct ucube_rpu *r)
+int ucube_shm_announce(struct ucube_rpu *r)
 {
-    static const unsigned long btcm_base[N_RPU_CORES] = { RPU0_BTCM_BASE, RPU1_BTCM_BASE };
-
-    if (!r->shm_va)
-        return;
-
-    /* The R5 can only reach DDR_LOW (below 2 GB): no point announcing it */
-    if (r->shm_phys + r->shm_size > SZ_2G) {
-        dev_warn(dev, "shared memory %d at 0x%llx is out of the R5's reach, not announced\n",
-                 r->core, (unsigned long long)r->shm_phys);
-        return;
-    }
-
-    r->shm_mailbox = devm_ioremap(dev, btcm_base[r->core] + RPU_SHM_MAILBOX_OFFSET,
-                                  RPU_SHM_MAILBOX_LEN);
-    if (!r->shm_mailbox)
-        dev_warn(dev, "cannot map the shared memory mailbox of core %d\n", r->core);
-}
-
-/*
- * Core r just rang: if its firmware has a mailbox that does not hold the
- * current window, write the window there and ring back. The core is running,
- * so its TCM is powered. Called from the IPI receive callback (atomic).
- *
- * Returns true if the doorbell was answered with the window, false if it is
- * an ordinary doorbell (or the firmware has no mailbox).
- */
-bool ucube_shm_announce(struct ucube_rpu *r)
-{
-    void __iomem *mb = r->shm_mailbox;
-    u32 addr = lower_32_bits(r->shm_phys);
-    u32 size = r->shm_size;
-
-    if (!mb || readl(mb + RPU_SHM_MAILBOX_MAGIC_REG) != RPU_SHM_MAILBOX_MAGIC)
-        return false;
-
-    if (readl(mb + RPU_SHM_MAILBOX_ADDR_REG) == addr &&
-        readl(mb + RPU_SHM_MAILBOX_SIZE_REG) == size)
-        return false;
-
-    /* size first: the firmware takes a non-zero addr to mean "complete" */
-    writel(size, mb + RPU_SHM_MAILBOX_SIZE_REG);
-    writel(addr, mb + RPU_SHM_MAILBOX_ADDR_REG);   /* writel orders it after size */
-
-    if (ucube_ipi_ring(r))
-        dev_warn(dev_data->shm_dev, "cannot ring core %d after announcing its window\n", r->core);
-    return true;
+    return ucube_ipi_send(r, r->ipi_window);
 }

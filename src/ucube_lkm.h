@@ -40,6 +40,8 @@
 #include <linux/fpga/fpga-mgr.h>
 #include <linux/fpga/fpga-region.h>
 #include <linux/mailbox_client.h>
+#include <linux/mailbox/zynqmp-ipi-message.h>
+#include <linux/remoteproc.h>
 #include <linux/wait.h>
 #include <linux/atomic.h>
 
@@ -95,22 +97,25 @@ struct ucube_fclk {
 };
 
 /*
- * Shared memory mailbox: the last 12 bytes of each R5 core's 64 KB BTCM (split
- * mode), where the firmware learns its window. Must match struct shm_mailbox
- * in the firmware (uscope_firmware src/hal/shm.h):
- *   +0 magic  written by the firmware: RPU_SHM_MAILBOX_MAGIC = has a mailbox
- *   +4 addr   written by Linux, last: window physical address
- *   +8 size   written by Linux, before addr: window size in bytes
+ * Management messages, one per doorbell, in the IPI message buffers (32
+ * bytes, described by the IPI mailbox nodes in the device tree). Must match
+ * struct ipi_msg and IPI_MSG_* in the firmware (uscope_firmware
+ * src/hal/ipi.h). The application's data goes through the shared memory
+ * window, never through these.
  */
-#define RPU_SHM_MAILBOX_MAGIC       0x55534D42U     /* "USMB" */
-#define RPU_SHM_MAILBOX_OFFSET      0xFFF4          /* from the core's BTCM base */
-#define RPU_SHM_MAILBOX_LEN         12
-#define RPU_SHM_MAILBOX_MAGIC_REG   0
-#define RPU_SHM_MAILBOX_ADDR_REG    4
-#define RPU_SHM_MAILBOX_SIZE_REG    8
-/* Global address of each core's BTCM */
-#define RPU0_BTCM_BASE              0xFFE20000UL
-#define RPU1_BTCM_BASE              0xFFEB0000UL
+struct ucube_ipi_msg {
+    u32 cmd;
+    u32 data[7];
+};
+#define RPU_IPI_MSG_LEN         sizeof(struct ucube_ipi_msg)    /* 32 */
+
+/* Both ways: the application's protocol has something in the window */
+#define RPU_IPI_DOORBELL        0x55490001U
+/*
+ * Linux -> R5: the core's window, data[0] address, data[1] size. Sent every
+ * time remoteproc starts the core, and at load to a core already running.
+ */
+#define RPU_IPI_SHM_WINDOW      0x55490002U
 
 /* Per RPU core: shared memory window and IPI doorbell (ucube_lkm_shm.c, ucube_lkm_ipi.c) */
 struct ucube_rpu {
@@ -119,13 +124,26 @@ struct ucube_rpu {
     void *shm_va;
     dma_addr_t shm_phys;
     size_t shm_size;
-    void __iomem *shm_mailbox;  /* mailbox in the core's TCM, NULL if not mapped */
-    /* IPI doorbell, DT mailboxes "tx_<core>" / "rx_<core>" */
+    /* IPI messages, DT mailboxes "tx_<core>" / "rx_<core>" */
     struct mbox_client ipi_cl;
     struct mbox_chan *ipi_tx;
     struct mbox_chan *ipi_rx;
     wait_queue_head_t ipi_wq;
     atomic_t ipi_count;         /* doorbells received from this core */
+    /*
+     * Messages sent to the core, built once: the mailbox framework queues
+     * the pointer, so a message must outlive its send. ipi_window is NULL
+     * when the window cannot be announced (none, or out of the R5's reach).
+     */
+    struct zynqmp_ipi_message *ipi_doorbell;
+    struct zynqmp_ipi_message *ipi_window;
+    /*
+     * The core's remoteproc, from the uScope node's ucube,rproc, and the
+     * subdevice whose start() sends the window whenever it boots. NULL if
+     * not found: the window is then only sent at load.
+     */
+    struct rproc *rproc;
+    struct rproc_subdev rproc_sd;
 };
 
 /* STRUCTURE FOR THE DEVICE SPECIFIC DATA*/
@@ -185,10 +203,11 @@ void ucube_rpu_clk_add_files(struct device *dev, struct ucube_fclk *f);
 int ucube_shm_alloc(struct device *dev);
 void ucube_shm_free(struct device *dev);
 int ucube_shm_mmap(struct ucube_rpu *r, struct vm_area_struct *vma);
-void ucube_shm_map_mailbox(struct device *dev, struct ucube_rpu *r);
-bool ucube_shm_announce(struct ucube_rpu *r);
+int ucube_shm_announce(struct ucube_rpu *r);
 
-/* IPI doorbell */
+/* IPI messages */
+struct zynqmp_ipi_message *ucube_ipi_msg_alloc(struct device *dev, u32 cmd);
+int ucube_ipi_send(struct ucube_rpu *r, struct zynqmp_ipi_message *msg);
 void ucube_ipi_init(struct device *dev);
 void ucube_ipi_free(void);
 int ucube_ipi_ring(struct ucube_rpu *r);
