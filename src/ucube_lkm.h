@@ -116,6 +116,11 @@ struct ucube_ipi_msg {
  * time remoteproc starts the core, and at load to a core already running.
  */
 #define RPU_IPI_SHM_WINDOW      0x55490002U
+/*
+ * R5 -> Linux: the firmware stopped in panic(). data[] is its crash record:
+ * reason, pc, cpsr, lr, sp, fsr, far (uscope_firmware src/runtime/panic.h).
+ */
+#define RPU_IPI_CRASH           0x55490003U
 
 /* Per RPU core: shared memory window and IPI doorbell (ucube_lkm_shm.c, ucube_lkm_ipi.c) */
 struct ucube_rpu {
@@ -130,6 +135,11 @@ struct ucube_rpu {
     struct mbox_chan *ipi_rx;
     wait_queue_head_t ipi_wq;
     atomic_t ipi_count;         /* doorbells received from this core */
+    /*
+     * The firmware sent RPU_IPI_CRASH: read() and poll() on the core's device
+     * fail until remoteproc starts the core again
+     */
+    bool crashed;
     /*
      * Messages sent to the core, built once: the mailbox framework queues
      * the pointer, so a message must outlive its send. ipi_window is NULL

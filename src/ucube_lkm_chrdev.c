@@ -24,10 +24,13 @@ static __poll_t ucube_lkm_poll(struct file *flip , struct poll_table_struct * po
         return mask;
     }
     if(ucube_minor_rpu(minor)){
-        /* Readable once this file's R5 has rung since its last read() */
+        /* Readable once this file's R5 has rung since its last read(); an
+         * error once it has crashed */
         struct ucube_rpu *r = ucube_minor_rpu(minor);
 
         poll_wait(flip, &r->ipi_wq, poll_struct);
+        if (READ_ONCE(r->crashed))
+            return POLLERR;
         if ((unsigned int)atomic_read(&r->ipi_count) != (uintptr_t)flip->private_data)
             return POLLIN | POLLRDNORM;
     }
@@ -180,7 +183,8 @@ static ssize_t ucube_lkm_read(
         if (copy_to_user(buffer, &result, 1)) return -EFAULT;
         return 1;
     } else if(ucube_minor_rpu(minor)){
-        /* Wait for this file's R5 to ring; return how many doorbells arrived since the last read */
+        /* Wait for this file's R5 to ring; return how many doorbells arrived
+         * since the last read, or -EIO once it has crashed */
         struct ucube_rpu *r = ucube_minor_rpu(minor);
         unsigned int seen = (uintptr_t)flip->private_data;
         unsigned int now;
@@ -188,12 +192,17 @@ static ssize_t ucube_lkm_read(
 
         if (count < sizeof(n))
             return -EINVAL;
+        if (READ_ONCE(r->crashed))
+            return -EIO;
         if ((unsigned int)atomic_read(&r->ipi_count) == seen) {
             if (flip->f_flags & O_NONBLOCK)
                 return -EAGAIN;
             if (wait_event_interruptible(r->ipi_wq,
+                    READ_ONCE(r->crashed) ||
                     (unsigned int)atomic_read(&r->ipi_count) != seen))
                 return -ERESTARTSYS;
+            if (READ_ONCE(r->crashed))
+                return -EIO;
         }
         now = atomic_read(&r->ipi_count);
         n = now - seen;

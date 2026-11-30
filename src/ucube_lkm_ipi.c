@@ -72,6 +72,34 @@ int ucube_ipi_send(struct ucube_rpu *r, struct zynqmp_ipi_message *msg)
     return rc < 0 ? rc : 0;
 }
 
+/* Reasons in RPU_IPI_CRASH, as enum panic_reason in the firmware's panic.h */
+static const char *const crash_reason[] = {
+    "no reason", "undefined instruction", "prefetch abort", "data abort",
+    "stack overflow", "abort()", "exit()", "assertion failed",
+    "pure virtual function called", "unexpected exception",
+};
+
+/*
+ * The firmware stopped in panic(): log its crash record, tell remoteproc (its
+ * state becomes "crashed"; the R5 driver disables recovery, so the core stays
+ * as it is, crash record included), and fail the readers waiting on it
+ */
+static void ucube_ipi_crash(struct device *dev, struct ucube_rpu *r, const struct ucube_ipi_msg *msg)
+{
+    const u32 *d = msg->data;
+
+    dev_err(dev, "R5_%d crashed: %s\n", r->core,
+            d[0] < ARRAY_SIZE(crash_reason) ? crash_reason[d[0]] : "unknown reason");
+    dev_err(dev, "  pc 0x%08x  lr 0x%08x  sp 0x%08x  cpsr 0x%08x  fsr 0x%08x  far 0x%08x\n",
+            d[1], d[3], d[4], d[2], d[5], d[6]);
+
+    WRITE_ONCE(r->crashed, true);
+    wake_up_interruptible(&r->ipi_wq);
+
+    if (r->rproc)
+        rproc_report_crash(r->rproc, RPROC_FATAL_ERROR);
+}
+
 /* R5 sent a message: acknowledge it (or the next one never arrives), act on it */
 static void ucube_ipi_rx(struct mbox_client *cl, void *data)
 {
@@ -95,6 +123,9 @@ static void ucube_ipi_rx(struct mbox_client *cl, void *data)
         atomic_inc(&r->ipi_count);
         wake_up_interruptible(&r->ipi_wq);
         break;
+    case RPU_IPI_CRASH:
+        ucube_ipi_crash(cl->dev, r, &msg);
+        break;
     default:
         dev_warn_ratelimited(cl->dev, "IPI %d: unknown message 0x%08x\n", r->core, msg.cmd);
         break;
@@ -105,6 +136,9 @@ static void ucube_ipi_rx(struct mbox_client *cl, void *data)
 static int ucube_rproc_start(struct rproc_subdev *sd)
 {
     struct ucube_rpu *r = container_of(sd, struct ucube_rpu, rproc_sd);
+
+    /* A new run: whatever crashed before is gone */
+    WRITE_ONCE(r->crashed, false);
 
     /*
      * The firmware may not have set up its IPI channel yet: the message waits
