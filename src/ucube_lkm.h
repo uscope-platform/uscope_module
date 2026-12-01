@@ -121,6 +121,12 @@ struct ucube_ipi_msg {
  * reason, pc, cpsr, lr, sp, fsr, far (uscope_firmware src/runtime/panic.h).
  */
 #define RPU_IPI_CRASH           0x55490003U
+/*
+ * R5_0 -> Linux: the other core stopped answering (the firmware's supervisor).
+ * data[0] the core that stalled, data[1] how long its heartbeat has not
+ * moved in ms, data[2] its event loop count, data[3] its interrupt count.
+ */
+#define RPU_IPI_PEER_STALLED    0x55490004U
 
 /* Per RPU core: shared memory window and IPI doorbell (ucube_lkm_shm.c, ucube_lkm_ipi.c) */
 struct ucube_rpu {
@@ -136,8 +142,9 @@ struct ucube_rpu {
     wait_queue_head_t ipi_wq;
     atomic_t ipi_count;         /* doorbells received from this core */
     /*
-     * The firmware sent RPU_IPI_CRASH: read() and poll() on the core's device
-     * fail until remoteproc starts the core again
+     * The firmware sent RPU_IPI_CRASH, or the other core RPU_IPI_PEER_STALLED
+     * about this one: read() and poll() on the core's device fail until
+     * remoteproc starts the core again
      */
     bool crashed;
     /*

@@ -80,10 +80,20 @@ static const char *const crash_reason[] = {
 };
 
 /*
- * The firmware stopped in panic(): log its crash record, tell remoteproc (its
- * state becomes "crashed"; the R5 driver disables recovery, so the core stays
- * as it is, crash record included), and fail the readers waiting on it
+ * The core is dead: tell remoteproc (its state becomes "crashed"; the R5
+ * driver disables recovery, so the core stays as it is, crash record
+ * included), and fail the readers waiting on it
  */
+static void ucube_rpu_crashed(struct ucube_rpu *r)
+{
+    WRITE_ONCE(r->crashed, true);
+    wake_up_interruptible(&r->ipi_wq);
+
+    if (r->rproc)
+        rproc_report_crash(r->rproc, RPROC_FATAL_ERROR);
+}
+
+/* The firmware stopped in panic(): log its crash record */
 static void ucube_ipi_crash(struct device *dev, struct ucube_rpu *r, const struct ucube_ipi_msg *msg)
 {
     const u32 *d = msg->data;
@@ -92,12 +102,27 @@ static void ucube_ipi_crash(struct device *dev, struct ucube_rpu *r, const struc
             d[0] < ARRAY_SIZE(crash_reason) ? crash_reason[d[0]] : "unknown reason");
     dev_err(dev, "  pc 0x%08x  lr 0x%08x  sp 0x%08x  cpsr 0x%08x  fsr 0x%08x  far 0x%08x\n",
             d[1], d[3], d[4], d[2], d[5], d[6]);
+    ucube_rpu_crashed(r);
+}
 
-    WRITE_ONCE(r->crashed, true);
-    wake_up_interruptible(&r->ipi_wq);
+/*
+ * The other core says this one stopped answering: it cannot report itself,
+ * so treat it as crashed, without a crash record
+ */
+static void ucube_ipi_peer_stalled(struct device *dev, struct ucube_rpu *from,
+                                   const struct ucube_ipi_msg *msg)
+{
+    const u32 *d = msg->data;
 
-    if (r->rproc)
-        rproc_report_crash(r->rproc, RPROC_FATAL_ERROR);
+    if (d[0] >= N_RPU_CORES || d[0] == from->core) {
+        dev_warn_ratelimited(dev, "R5_%d reported a stall of core %u\n", from->core, d[0]);
+        return;
+    }
+
+    dev_err(dev, "R5_%u stalled: no heartbeat for %u ms (seen by R5_%d)\n",
+            d[0], d[1], from->core);
+    dev_err(dev, "  event loop count %u  interrupt count %u\n", d[2], d[3]);
+    ucube_rpu_crashed(&dev_data->rpu[d[0]]);
 }
 
 /* R5 sent a message: acknowledge it (or the next one never arrives), act on it */
@@ -125,6 +150,9 @@ static void ucube_ipi_rx(struct mbox_client *cl, void *data)
         break;
     case RPU_IPI_CRASH:
         ucube_ipi_crash(cl->dev, r, &msg);
+        break;
+    case RPU_IPI_PEER_STALLED:
+        ucube_ipi_peer_stalled(cl->dev, r, &msg);
         break;
     default:
         dev_warn_ratelimited(cl->dev, "IPI %d: unknown message 0x%08x\n", r->core, msg.cmd);
