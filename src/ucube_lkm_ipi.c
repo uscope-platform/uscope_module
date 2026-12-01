@@ -76,7 +76,7 @@ int ucube_ipi_send(struct ucube_rpu *r, struct zynqmp_ipi_message *msg)
 static const char *const crash_reason[] = {
     "no reason", "undefined instruction", "prefetch abort", "data abort",
     "stack overflow", "abort()", "exit()", "assertion failed",
-    "pure virtual function called", "unexpected exception",
+    "pure virtual function called", "unexpected exception", "watchdog expired",
 };
 
 /*
